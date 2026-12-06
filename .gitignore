@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+.env
+dry-run-out/
+manifests-branch/
+
+# Terraform: state stays local (back it up), never committed
+.terraform/
+*.tfstate
+*.tfstate.*
+terraform.tfstate.d/
+terraform.tfvars
+*.tfplan
+crash.log

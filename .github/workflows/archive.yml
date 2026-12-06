@@ -1,0 +1,96 @@
+name: archive
+
+on:
+  schedule:
+    - cron: "17 7 * * *" # 07:17 UTC daily, about 8 hours after the city's usual update
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Archive again even if today already has a run
+        type: boolean
+        default: false
+
+permissions:
+  contents: write # push the manifest to the manifests branch (GITHUB_TOKEN, no PAT)
+  id-token: write # OIDC sign-in to AWS (no stored AWS keys)
+
+concurrency:
+  group: archive
+  cancel-in-progress: false
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      HC_PING_URL: ${{ secrets.HC_PING_URL }}
+    steps:
+      - name: Ping start
+        if: env.HC_PING_URL != ''
+        run: curl -fsS -m 10 --retry 5 "$HC_PING_URL/start" || true
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check out the manifests branch
+        uses: actions/checkout@v4
+        with:
+          ref: manifests
+          path: manifests-branch
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+
+      - name: Archive
+        id: run
+        env:
+          S3_BUCKET: ${{ vars.S3_BUCKET }}
+          FORCE: ${{ inputs.force && '--force' || '' }}
+        run: python -m archiver run --manifests-dir manifests-branch/manifests $FORCE
+
+      - name: Commit the manifest
+        if: steps.run.outputs.status == 'stored'
+        working-directory: manifests-branch
+        env:
+          RUN_ID: ${{ steps.run.outputs.run_id }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add manifests
+          git commit -m "manifest $RUN_ID"
+          for i in 1 2 3 4 5; do
+            git push origin HEAD:manifests && exit 0
+            sleep 10
+            git pull --rebase origin manifests
+          done
+          exit 1
+
+      - name: Check the hash chain
+        run: python -m archiver chain --manifests-dir manifests-branch/manifests
+
+      - name: Report alerts
+        if: steps.run.outputs.alerts != '' && steps.run.outputs.alerts != '0'
+        env:
+          ALERT_TEXT: ${{ steps.run.outputs.alert_text }}
+        run: |
+          echo "::warning::$ALERT_TEXT"
+          if [ -n "$HC_PING_URL" ]; then curl -fsS -m 10 --retry 5 --data-raw "$ALERT_TEXT" "$HC_PING_URL/fail" || true; fi
+          exit 1
+
+      - name: Ping success
+        if: success() && env.HC_PING_URL != ''
+        run: curl -fsS -m 10 --retry 5 "$HC_PING_URL" || true
+
+      - name: Ping failure
+        if: failure() && env.HC_PING_URL != ''
+        run: curl -fsS -m 10 --retry 5 "$HC_PING_URL/fail" || true
